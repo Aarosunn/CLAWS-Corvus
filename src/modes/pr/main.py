@@ -16,6 +16,7 @@ import numpy as np
 
 from src.config import (
     CONFIDENCE_THRESH_HIGH,
+    EMIT_VOICESTRING,
     STALE_TELEMETRY_S,
     TTTDTT_URL,
 )
@@ -30,8 +31,11 @@ VAD_FRAME_SAMPLES = 512        # ~32 ms at 16 kHz (Silero requirement)
 WAKEWORD_BLOCK_SAMPLES = 1280  # ~80 ms at 16 kHz (openWakeWord requirement)
 SAMPLE_RATE = 16000
 SILENCE_FRAMES_TO_END = 25     # ~800 ms of silence terminates capture
+MIN_SPEECH_FRAMES = 5          # ~160 ms of speech required to send capture to STT (suppresses Whisper hallucinations on near-silent captures from wake misfires)
 MAX_CAPTURE_S = 8.0
-WAKE_COOLDOWN_S = 0.3   # ignore wake fires for this long after playback ends
+WAKE_COOLDOWN_S = 1.5   # rigid minimum cooldown after playback (swallows speaker-ringing tail)
+POST_PLAYBACK_QUIET_FRAMES = 12   # ~1 s of quiet mic input required after the rigid cooldown before wake re-arms (so people explaining/talking after Piper don't trigger misfires)
+SILENCE_RMS_THRESHOLD = 0.01      # frame RMS below this counts as "quiet" for the arming gate
 
 WAKE_MODEL_PATH = Path(__file__).resolve().parents[3] / "models" / "wake_word" / "hey_corvus.onnx"
 
@@ -55,15 +59,36 @@ PR_EVENT_COLORS = {
 }
 
 
-async def capture_utterance(queue: asyncio.Queue, vad) -> np.ndarray:
+def _register_ptt(sio_client, wake_triggered: asyncio.Event) -> None:
+    """Subscribe to 'corvus-ptt' so a browser click races the wakeword.
+
+    The python-socketio AsyncClient dispatches the handler on the same asyncio
+    loop as voice_loop, so the handler can `set()` the event directly — no
+    call_soon_threadsafe needed (that pattern is only required by the
+    sounddevice audio thread that runs wake.process_with_score()).
+    """
+    async def _on_ptt(*_args):
+        wake_triggered.set()
+
+    sio_client.on("corvus-ptt", _on_ptt)
+
+
+async def capture_utterance(queue: asyncio.Queue, vad) -> tuple[np.ndarray, bool]:
     """Pull mic chunks from the shared stream's queue, re-block into 512-sample
     VAD frames, and terminate after SILENCE_FRAMES_TO_END consecutive silent
     frames (or MAX_CAPTURE_S total). Sharing one stream avoids the input-overflow
     that came from opening a fresh sd.rec() per VAD frame while the wake-word
-    stream was still open."""
+    stream was still open.
+
+    Returns (audio, had_speech). had_speech is True iff VAD reported speech on
+    at least MIN_SPEECH_FRAMES frames during the window. Lets the caller skip
+    Whisper on wake-word misfires that captured only ambient noise — Whisper
+    hallucinates 'Thank you for watching!' / 'Thanks for watching' on silence
+    (its training data is full of YouTube outros)."""
     buffer: list[np.ndarray] = []
     vad_carry = np.zeros(0, dtype=np.float32)
     silent_frames = 0
+    speech_frames = 0
     frames_processed = 0
     max_frames = int((MAX_CAPTURE_S * SAMPLE_RATE) // VAD_FRAME_SAMPLES)
     vad.reset()
@@ -77,6 +102,7 @@ async def capture_utterance(queue: asyncio.Queue, vad) -> np.ndarray:
             vad_carry = vad_carry[VAD_FRAME_SAMPLES:]
             if vad.is_speech(frame):
                 silent_frames = 0
+                speech_frames += 1
             else:
                 silent_frames += 1
             frames_processed += 1
@@ -84,20 +110,24 @@ async def capture_utterance(queue: asyncio.Queue, vad) -> np.ndarray:
                 silent_frames >= SILENCE_FRAMES_TO_END
                 and frames_processed > SILENCE_FRAMES_TO_END
             ):
-                return np.concatenate(buffer)
-    return np.concatenate(buffer) if buffer else np.zeros(0, dtype=np.float32)
+                audio = np.concatenate(buffer)
+                return audio, speech_frames >= MIN_SPEECH_FRAMES
+    audio = np.concatenate(buffer) if buffer else np.zeros(0, dtype=np.float32)
+    return audio, speech_frames >= MIN_SPEECH_FRAMES
 
 
-async def voice_loop(classifier, cache, stt, tts, vad, wake) -> None:
+async def voice_loop(classifier, cache, stt, tts, vad, wake, sio_client) -> None:
     from src.voice.audio_io import open_input_stream, play_blocking
 
     log.info("Wake word listener active. Say 'hey corvus' to interact.")
     wake_triggered = asyncio.Event()
     main_loop = asyncio.get_event_loop()
+    _register_ptt(sio_client, wake_triggered)
     capture_queue: asyncio.Queue = asyncio.Queue()
     state = {"mode": "wake"}                # 'wake' | 'capture' | 'playback'
     wake_cooldown_until = {"deadline": 0.0}  # mutable holder so the callback can read it
     last_wake_score = {"value": 0.0}         # ditto, surfaces score to the [WAKE] log line
+    quiet_streak = {"count": POST_PLAYBACK_QUIET_FRAMES}  # start fully armed; reset to 0 after each playback
 
     def callback(indata, frames, time_info, status):
         if status:
@@ -107,7 +137,15 @@ async def voice_loop(classifier, cache, stt, tts, vad, wake) -> None:
         chunk = (indata[:, 0] if indata.ndim > 1 else indata).astype(np.float32, copy=True)
         if state["mode"] == "wake":
             if time.monotonic() < wake_cooldown_until["deadline"]:
-                return                       # cooldown: drop wake input briefly
+                return                       # phase 1: rigid cooldown (speaker tail)
+            if quiet_streak["count"] < POST_PLAYBACK_QUIET_FRAMES:
+                # phase 2: silence-arming. Wake stays gated while people are talking; re-arms once room is quiet.
+                rms = float(np.sqrt(np.mean(chunk ** 2))) if chunk.size else 0.0
+                if rms < SILENCE_RMS_THRESHOLD:
+                    quiet_streak["count"] += 1
+                else:
+                    quiet_streak["count"] = 0
+                return
             triggered, score = wake.process_with_score(chunk)
             if triggered:
                 last_wake_score["value"] = score
@@ -130,9 +168,13 @@ async def voice_loop(classifier, cache, stt, tts, vad, wake) -> None:
                 capture_queue.get_nowait()
             state["mode"] = "capture"
             try:
-                audio = await capture_utterance(capture_queue, vad)
+                audio, had_speech = await capture_utterance(capture_queue, vad)
             finally:
                 state["mode"] = "wake"   # provisional; re-flipped below on playback path
+
+            if not had_speech:
+                log.info("no speech detected after wake; skipping", extra={"event": "vad"})
+                continue
 
             command = await main_loop.run_in_executor(None, lambda: stt.transcribe(audio))
             log.info("%r", command, extra={"event": "stt"})
@@ -149,6 +191,12 @@ async def voice_loop(classifier, cache, stt, tts, vad, wake) -> None:
             )
             log.info("%s", response_text, extra={"event": "reply"})
 
+            if EMIT_VOICESTRING:
+                try:
+                    await sio_client.emit("voiceString", response_text)
+                except Exception:
+                    log.warning("pr: voiceString emit failed; continuing")
+
             audio_out = await main_loop.run_in_executor(None, lambda: tts.synthesize(response_text))
             playback_duration_s = len(audio_out) / float(tts.sample_rate) if len(audio_out) else 0.0
             log.info("speaking %.1fs", playback_duration_s, extra={"event": "tts"})
@@ -159,6 +207,7 @@ async def voice_loop(classifier, cache, stt, tts, vad, wake) -> None:
             finally:
                 wake.reset()
                 wake_cooldown_until["deadline"] = time.monotonic() + WAKE_COOLDOWN_S
+                quiet_streak["count"] = 0      # require room silence before wake re-arms
                 state["mode"] = "wake"
 
 
@@ -223,9 +272,9 @@ async def start_agent(text_mode: bool) -> None:
             log.info("Whisper STT loaded")
             vad = SileroVAD()
             log.info("Silero VAD loaded")
-            wake = WakeWordDetector(model_paths=[str(WAKE_MODEL_PATH)])
+            wake = WakeWordDetector(model_paths=[str(WAKE_MODEL_PATH)], threshold=0.7)
             log.info("openWakeWord loaded")
-            await voice_loop(classifier, cache, stt, tts, vad, wake)
+            await voice_loop(classifier, cache, stt, tts, vad, wake, sio_client)
     finally:
         await sio_client.stop()
 

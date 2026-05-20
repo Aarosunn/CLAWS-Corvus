@@ -44,6 +44,16 @@ class TelemetryClient:
     def connected(self) -> bool:
         return self._sio.connected
 
+    def on(self, event: str, handler) -> None:
+        """Register a handler for a TTTDTT-broadcast event on the default namespace.
+
+        Used by PR mode to subscribe to 'corvus-ptt' alongside the internal
+        telemetry handlers wired in __init__. The python-socketio AsyncClient
+        dispatches the handler on the same event loop as the SIO client, so
+        async handlers can `set()` an asyncio.Event directly.
+        """
+        self._sio.on(event, handler)
+
     async def emit(self, event: str, data) -> None:
         if not self._sio.connected:
             return
